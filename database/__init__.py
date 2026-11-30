@@ -11,7 +11,14 @@ from database.db import (
     delete_uploaded_paper,
     create_user,
     authenticate_user,
+    create_or_login_oauth_user,
     get_user_by_id,
     get_user_db_path,
     get_user_profile_from_db,
+    create_research_job,
+    update_research_job,
+    get_research_job,
+    list_research_jobs,
+    delete_research_job,
 )
+from database.storage import get_storage_backend, get_storage_info

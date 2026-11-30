@@ -1,0 +1,54 @@
+version: "3.9"
+
+services:
+  app:
+    build: .
+    container_name: antigravity_epistemic_engine
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://epistemic:epistemic_secret@postgres:5432/epistemic_db
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./data:/app/data
+      - ./output:/app/output
+      - ./uploaded_papers:/app/uploaded_papers
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: antigravity_postgres
+    environment:
+      POSTGRES_USER: epistemic
+      POSTGRES_PASSWORD: epistemic_secret
+      POSTGRES_DB: epistemic_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./database/postgres_rls.sql:/docker-entrypoint-initdb.d/01_schema_rls.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U epistemic -d epistemic_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: antigravity_redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  pg_data:

@@ -1,5 +1,6 @@
 crewai>=0.80.0
 langchain-google-genai
+google-genai
 python-dotenv
 duckduckgo-search
 ddgs
@@ -8,3 +9,13 @@ pydantic
 requests
 fastapi
 uvicorn
+PyJWT
+bcrypt
+chromadb
+pdfplumber
+numpy
+scipy
+matplotlib
+# Optional Production Scale Adapters (Docker / Cloud):
+# psycopg[binary]
+# redis

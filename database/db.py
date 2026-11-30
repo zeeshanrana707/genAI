@@ -13,6 +13,8 @@ from pathlib import Path
 from datetime import datetime
 from typing import Dict, Any, List, Optional
 
+import bcrypt
+
 DB_DIR = Path(__file__).resolve().parent.parent / "data"
 DB_DIR.mkdir(parents=True, exist_ok=True)
 MASTER_DB_PATH = DB_DIR / "epistemic_store.db"
@@ -74,6 +76,26 @@ def init_user_db(db_path: Path, profile_data: Optional[Dict[str, Any]] = None):
                 text TEXT NOT NULL,
                 uploaded_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS research_jobs (
+                job_id TEXT PRIMARY KEY,
+                stream_id TEXT,
+                session_id TEXT,
+                prompt TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'auto',
+                engine TEXT NOT NULL DEFAULT 'gemini',
+                status TEXT NOT NULL DEFAULT 'queued',
+                progress INTEGER NOT NULL DEFAULT 0,
+                current_stage TEXT,
+                error TEXT,
+                result_summary TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_jobs_created ON research_jobs(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_jobs_status ON research_jobs(status);
         """)
 
         if profile_data:
@@ -99,14 +121,19 @@ def init_user_db(db_path: Path, profile_data: Optional[Dict[str, Any]] = None):
         conn.close()
 
 
+_INITIALIZED_USER_DBS = set()
+
+
 def get_connection(user_id: Optional[str] = None) -> sqlite3.Connection:
     """Connect to user's dedicated SQLite database (or master DB if user_id is None)."""
     if user_id is None:
         db_path = MASTER_DB_PATH
     else:
         db_path = get_user_db_path(user_id)
-        if not db_path.exists():
+        db_key = str(db_path)
+        if not db_path.exists() or db_key not in _INITIALIZED_USER_DBS:
             init_user_db(db_path)
+            _INITIALIZED_USER_DBS.add(db_key)
 
     conn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=30.0)
     conn.execute("PRAGMA journal_mode = WAL;")
@@ -156,6 +183,26 @@ def init_db():
                 text TEXT NOT NULL,
                 uploaded_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS research_jobs (
+                job_id TEXT PRIMARY KEY,
+                stream_id TEXT,
+                session_id TEXT,
+                prompt TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'auto',
+                engine TEXT NOT NULL DEFAULT 'gemini',
+                status TEXT NOT NULL DEFAULT 'queued',
+                progress INTEGER NOT NULL DEFAULT 0,
+                current_stage TEXT,
+                error TEXT,
+                result_summary TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_jobs_created ON research_jobs(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_jobs_status ON research_jobs(status);
         """)
         # Migration: Ensure all columns exist in master users table
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
@@ -361,20 +408,22 @@ def delete_uploaded_paper(paper_id: str, user_id: Optional[str] = None) -> bool:
 
 
 # =====================================================================
-# User Authentication & Dedicated Database Provisioning
+# User Authentication & Dedicated Database Provisioning (bcrypt + JWT)
 # =====================================================================
 
 def hash_password(password: str, salt: Optional[str] = None) -> str:
-    """Hash password with sha256 and unique 16-byte cryptographic salt."""
-    if not salt:
-        salt = secrets.token_hex(16)
-    hashed = hashlib.sha256((salt + password).encode("utf-8")).hexdigest()
-    return f"{salt}${hashed}"
+    """Hash password with adaptive bcrypt (12 rounds). Keeps optional salt arg only for legacy verification."""
+    if salt is not None:
+        hashed = hashlib.sha256((salt + password).encode("utf-8")).hexdigest()
+        return f"{salt}${hashed}"
+    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt(rounds=12)).decode("utf-8")
 
 
 def verify_password(password: str, stored_hash: str) -> bool:
-    """Verify password against stored salt$hash string."""
+    """Verify password against bcrypt hash or legacy salted sha256 hash."""
     try:
+        if stored_hash.startswith("$2"):
+            return bcrypt.checkpw(password.encode("utf-8"), stored_hash.encode("utf-8"))
         salt, _ = stored_hash.split("$", 1)
         return hash_password(password, salt) == stored_hash
     except Exception:
@@ -478,7 +527,7 @@ def create_user(name: str, email: str, password: str, plan: str = "Pro") -> Dict
 
 
 def authenticate_user(email: str, password: str) -> Dict[str, Any]:
-    """Authenticate user credentials and ensure their dedicated SQLite database is connected."""
+    """Authenticate user credentials, transparently upgrade legacy hashes to bcrypt, and sync DB."""
     email_clean = email.strip().lower()
     if not email_clean or not password:
         raise ValueError("Email and password are required.")
@@ -493,7 +542,16 @@ def authenticate_user(email: str, password: str) -> Dict[str, Any]:
 
         user_id = row["user_id"]
         now = datetime.now().isoformat()
-        master_conn.execute("UPDATE users SET last_login = ? WHERE user_id = ?", (now, user_id))
+        stored_hash = row["password_hash"]
+        if not stored_hash.startswith("$2"):
+            # Automatically rehash legacy sha256 password to bcrypt on login
+            stored_hash = hash_password(password)
+            master_conn.execute(
+                "UPDATE users SET password_hash = ?, last_login = ? WHERE user_id = ?",
+                (stored_hash, now, user_id),
+            )
+        else:
+            master_conn.execute("UPDATE users SET last_login = ? WHERE user_id = ?", (now, user_id))
 
     # Ensure their private DB exists and is updated with last login
     user_db_path = get_user_db_path(user_id)
@@ -501,7 +559,7 @@ def authenticate_user(email: str, password: str) -> Dict[str, Any]:
         "user_id": user_id,
         "name": row["name"],
         "email": row["email"],
-        "password_hash": row["password_hash"],
+        "password_hash": stored_hash,
         "plan": row["plan"],
         "created_at": row["created_at"],
         "last_login": now
@@ -514,6 +572,63 @@ def authenticate_user(email: str, password: str) -> Dict[str, Any]:
         "email": row["email"],
         "plan": row["plan"],
         "db_file": f"{user_id}.db"
+    }
+
+
+def create_or_login_oauth_user(name: str, email: str, provider: str = "oauth", plan: str = "Pro") -> Dict[str, Any]:
+    """Sign in or provision a user authenticated via an external OAuth2 provider (Google/GitHub)."""
+    email_clean = email.strip().lower()
+    name_clean = (name or email_clean.split("@")[0]).strip()
+    if not email_clean or "@" not in email_clean:
+        raise ValueError("OAuth provider did not return a valid email address.")
+
+    now = datetime.now().isoformat()
+    with get_connection(None) as master_conn:
+        row = master_conn.execute("SELECT * FROM users WHERE LOWER(email) = ?", (email_clean,)).fetchone()
+        if row:
+            user_id = row["user_id"]
+            master_conn.execute("UPDATE users SET last_login = ? WHERE user_id = ?", (now, user_id))
+            profile_data = {
+                "user_id": user_id,
+                "name": row["name"],
+                "email": row["email"],
+                "password_hash": row["password_hash"],
+                "plan": row["plan"],
+                "created_at": row["created_at"],
+                "last_login": now,
+            }
+            user_plan = row["plan"]
+            user_name = row["name"]
+        else:
+            user_id = str(uuid.uuid4())
+            # Unusable random password placeholder for pure OAuth accounts
+            pwd_hash = hash_password(secrets.token_urlsafe(32))
+            db_file_name = f"{user_id}.db"
+            master_conn.execute("""
+                INSERT INTO users (user_id, name, email, password_hash, plan, db_file, created_at, last_login)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (user_id, name_clean, email_clean, pwd_hash, plan, db_file_name, now, now))
+            profile_data = {
+                "user_id": user_id,
+                "name": name_clean,
+                "email": email_clean,
+                "password_hash": pwd_hash,
+                "plan": plan,
+                "created_at": now,
+                "last_login": now,
+            }
+            user_plan = plan
+            user_name = name_clean
+
+    user_db_path = get_user_db_path(user_id)
+    init_user_db(user_db_path, profile_data)
+    return {
+        "user_id": user_id,
+        "name": user_name,
+        "email": email_clean,
+        "plan": user_plan,
+        "db_file": f"{user_id}.db",
+        "oauth_provider": provider,
     }
 
 
@@ -533,6 +648,99 @@ def get_user_profile_from_db(user_id: str) -> Optional[Dict[str, Any]]:
         if not row:
             return None
         return dict(row)
+
+
+# =====================================================================
+# Persistent Background Research Job Lifecycle (Per-User Isolated)
+# =====================================================================
+
+def create_research_job(
+    job_id: str,
+    prompt: str,
+    session_id: Optional[str] = None,
+    stream_id: Optional[str] = None,
+    mode: str = "auto",
+    engine: str = "gemini",
+    status: str = "queued",
+    current_stage: str = "Queued for worker execution",
+    user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Insert a new persistent research job record into user's isolated SQLite database."""
+    now = datetime.now().isoformat()
+    with get_connection(user_id) as conn:
+        conn.execute("""
+            INSERT INTO research_jobs
+                (job_id, stream_id, session_id, prompt, mode, engine, status, progress, current_stage, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (job_id, stream_id, session_id, prompt, mode, engine, status, 0, current_stage, now, now))
+    return get_research_job(job_id, user_id=user_id) or {}
+
+
+def update_research_job(
+    job_id: str,
+    status: Optional[str] = None,
+    progress: Optional[int] = None,
+    current_stage: Optional[str] = None,
+    stream_id: Optional[str] = None,
+    error: Optional[str] = None,
+    result_summary: Optional[str] = None,
+    completed: bool = False,
+    user_id: Optional[str] = None,
+) -> None:
+    """Update status/progress/result metadata for a background research job."""
+    fields = ["updated_at = ?"]
+    params: List[Any] = [datetime.now().isoformat()]
+
+    if status is not None:
+        fields.append("status = ?")
+        params.append(status)
+    if progress is not None:
+        fields.append("progress = ?")
+        params.append(max(0, min(100, int(progress))))
+    if current_stage is not None:
+        fields.append("current_stage = ?")
+        params.append(current_stage)
+    if stream_id is not None:
+        fields.append("stream_id = ?")
+        params.append(stream_id)
+    if error is not None:
+        fields.append("error = ?")
+        params.append(error)
+    if result_summary is not None:
+        fields.append("result_summary = ?")
+        params.append(result_summary[:1500])
+    if completed:
+        fields.append("completed_at = ?")
+        params.append(datetime.now().isoformat())
+
+    params.append(job_id)
+    with get_connection(user_id) as conn:
+        conn.execute(f"UPDATE research_jobs SET {', '.join(fields)} WHERE job_id = ?", params)
+
+
+def get_research_job(job_id: str, user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Fetch a single persistent research job record from user's database."""
+    with get_connection(user_id) as conn:
+        row = conn.execute("SELECT * FROM research_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def list_research_jobs(limit: int = 20, user_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    """List recent background research jobs for a user sorted newest-first."""
+    with get_connection(user_id) as conn:
+        rows = conn.execute("""
+            SELECT * FROM research_jobs
+            ORDER BY created_at DESC
+            LIMIT ?
+        """, (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+
+def delete_research_job(job_id: str, user_id: Optional[str] = None) -> bool:
+    """Delete a job record from user's database."""
+    with get_connection(user_id) as conn:
+        res = conn.execute("DELETE FROM research_jobs WHERE job_id = ?", (job_id,))
+        return res.rowcount > 0
 
 
 # Initialize on import

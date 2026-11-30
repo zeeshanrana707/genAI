@@ -29,7 +29,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 from fastapi import FastAPI, Request, UploadFile, File
-from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse, RedirectResponse
 from pydantic import BaseModel
 import uvicorn
 import pdfplumber
@@ -49,24 +49,51 @@ from agents.stream_orchestrator import stream_multi_agent_pipeline
 from agents.stream_bus import stream_bus
 from tools.secure_sandbox import SecureSandboxRunner
 import database
+from auth import (
+    create_access_token,
+    decode_access_token,
+    extract_token_from_request,
+    set_auth_cookie,
+    clear_auth_cookie,
+    get_oauth_providers_status,
+    create_oauth_state_token,
+    verify_oauth_state_token,
+    build_google_auth_url,
+    build_github_auth_url,
+    exchange_google_code,
+    exchange_github_code,
+)
+from rag import (
+    index_paper_pages,
+    retrieve_relevant_passages,
+    delete_paper_vectors,
+    get_user_vector_stats,
+)
+from jobs import job_manager
 
 PLOTS_DIR = Path(__file__).resolve().parent / "output" / "plots"
 PLOTS_DIR.mkdir(parents=True, exist_ok=True)
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="Perplexity Deep Research & Multi-Agent Enterprise Canvas")
 app.mount("/output/plots", StaticFiles(directory=str(PLOTS_DIR)), name="plots")
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+def get_authenticated_claims(request: Request) -> Optional[Dict[str, Any]]:
+    """Extract and cryptographically verify JWT session claims from cookie or Bearer header."""
+    token = extract_token_from_request(request)
+    if not token:
+        return None
+    return decode_access_token(token)
 
 
 def resolve_user_id(request: Request, explicit_user_id: Optional[str] = None) -> str:
-    """Extract user_id from explicit argument, header, or query param, falling back to guest."""
-    if explicit_user_id and explicit_user_id.strip() not in ("", "undefined", "null"):
-        return explicit_user_id.strip()
-    header_val = request.headers.get("X-User-Id")
-    if header_val and header_val.strip() not in ("", "undefined", "null"):
-        return header_val.strip()
-    query_val = request.query_params.get("user_id")
-    if query_val and query_val.strip() not in ("", "undefined", "null"):
-        return query_val.strip()
+    """Resolve active tenant strictly from verified JWT claims, falling back to isolated guest."""
+    claims = get_authenticated_claims(request)
+    if claims and claims.get("sub"):
+        return str(claims["sub"])
     return "guest"
 
 
@@ -121,12 +148,15 @@ async def stream_agents(
     engine: str = "gemini",
     session_id: Optional[str] = None,
     stream_id: Optional[str] = None,
+    job_id: Optional[str] = None,
     paper_ids: Optional[str] = None,
     gemini_api_key: Optional[str] = None,
     user_id: Optional[str] = None
 ):
+    """Server-Sent Events streaming endpoint backed by persistent JobQueue, StreamEventBus, Semantic RAG, and tenant DB."""
     active_user_id = resolve_user_id(request, user_id)
-    """Server-Sent Events streaming endpoint with decoupled StreamEventBus, Last-Event-ID replay, and SQLite WAL persistence."""
+    storage = database.get_storage_backend()
+
     # 1. Detect Last-Event-ID for reconnection from either HTTP header or query param
     last_event_id: Optional[int] = None
     header_val = request.headers.get("last-event-id")
@@ -135,8 +165,13 @@ async def stream_agents(
     elif request.query_params.get("last_event_id") and request.query_params.get("last_event_id").strip().isdigit():
         last_event_id = int(request.query_params.get("last_event_id").strip())
 
-    # 2. Reconnection check: if stream_id or session_id matches an existing channel
+    # 2. Reconnection check: resolve channel by job_id, stream_id, or session_id
     existing_channel = None
+    if job_id and not stream_id:
+        job_rec = storage.get_research_job(job_id, user_id=active_user_id)
+        if job_rec and job_rec.get("stream_id"):
+            stream_id = job_rec["stream_id"]
+
     if stream_id:
         existing_channel = stream_bus.get_channel(stream_id)
     elif session_id and (last_event_id is not None or not prompt.strip()):
@@ -155,18 +190,15 @@ async def stream_agents(
             existing_channel.subscribe(q)
             latest_seen = last_event_id if last_event_id is not None else 0
             try:
-                # Replay any buffered events strictly greater than last_event_id
                 missed = existing_channel.get_events_since(latest_seen)
                 for ev in missed:
                     if ev.event_id > latest_seen:
                         latest_seen = ev.event_id
                         yield ev.raw
 
-                # If already completed and caught up, terminate gracefully
                 if existing_channel.is_completed:
                     return
 
-                # Otherwise stream incoming live events as agents produce them
                 while True:
                     event_obj = await q.get()
                     if event_obj is None:
@@ -188,140 +220,34 @@ async def stream_agents(
             }
         )
 
-    # 3. New Stream Execution: Validate prompt
+    # 3. Enqueue a new persistent background research job on the worker pool
     if not prompt.strip():
         return JSONResponse(status_code=400, content={"error": "Prompt query parameter is required for a new research run."})
 
-    new_stream_id = stream_id or f"stream_{int(time.time())}_{uuid.uuid4().hex[:6]}"
-    channel = stream_bus.create_channel(new_stream_id, session_id=session_id)
     loop = asyncio.get_running_loop()
+    selected_pids = [pid.strip() for pid in paper_ids.split(",") if pid.strip()] if paper_ids else None
+    enqueued = job_manager.enqueue_job(
+        prompt=prompt,
+        user_id=active_user_id,
+        client_name=client,
+        mode=mode,
+        engine=engine,
+        session_id=session_id,
+        stream_id=stream_id,
+        paper_ids=selected_pids,
+        gemini_api_key=gemini_api_key,
+        loop=loop,
+    )
+    new_stream_id = enqueued["stream_id"]
+    new_job_id = enqueued["job_id"]
+    channel = enqueued["channel"]
 
-    # Retrieve prior session research context and sources from persistent SQLite DB
-    prior_context = ""
-    prior_sources = []
-    if session_id:
-        history_list = database.get_session_history(session_id, limit=6, user_id=active_user_id)
-        if history_list:
-            last_t = history_list[-1]
-            prior_context = last_t.get("research", "")
-            prior_sources = last_t.get("sources", [])
-
-            if len(history_list) > 1:
-                history_blocks = []
-                for h in history_list[-3:]:
-                    history_blocks.append(
-                        f"Turn Query: {h.get('prompt', '')}\n"
-                        f"Findings Summary:\n{h.get('research', '')[:2000]}"
-                    )
-                prior_context = (
-                    "=== PRIOR CONVERSATION HISTORY ===\n\n" +
-                    "\n\n---\n\n".join(history_blocks) +
-                    "\n\n=== LATEST RESEARCH REPORT ===\n\n" +
-                    last_t.get("research", "")
-                )
-
-    # Retrieve text from selected uploaded reference papers via SQLite
-    uploaded_text_parts = []
-    if paper_ids:
-        p_ids = [pid.strip() for pid in paper_ids.split(",") if pid.strip()]
-        papers_data = database.get_uploaded_paper_texts(p_ids, user_id=active_user_id)
-        for p in papers_data:
-            uploaded_text_parts.append(
-                f"=== UPLOADED PAPER: {p['filename']} ===\n"
-                f"{p['text'][:4000]}"
-            )
-    uploaded_papers_text = "\n\n".join(uploaded_text_parts)
-
-    # 4. Decoupled Background Agent Worker Thread
-    def run_pipeline_worker(target_id: str):
-        accumulated_research = ""
-        accumulated_sources = []
-        plot_b64 = ""
-        plot_path = ""
-        deliverables_dict = {}
-
-        try:
-            for sse_event in stream_multi_agent_pipeline(
-                user_prompt=prompt,
-                client_name=client,
-                mode=mode,
-                engine=engine,
-                prior_context=prior_context,
-                prior_sources=prior_sources,
-                uploaded_papers_text=uploaded_papers_text,
-                gemini_api_key=gemini_api_key
-            ):
-                # Cooperative cancellation check
-                if not stream_bus.is_channel_running(target_id):
-                    print(f"[StreamBus] Worker halted for cancelled stream {target_id}")
-                    break
-
-                if "pipeline_finished" in sse_event:
-                    try:
-                        clean = sse_event.strip().replace("data: ", "", 1)
-                        parsed = json.loads(clean)
-                        if parsed.get("research"):
-                            accumulated_research = parsed["research"]
-                        if parsed.get("sources"):
-                            accumulated_sources = parsed["sources"]
-                        plot_b64 = parsed.get("plot_base64", "")
-                        plot_path = parsed.get("plot_path", "")
-                        deliverables_dict = {
-                            "email_subject": parsed.get("email_subject"),
-                            "email_body": parsed.get("email_body"),
-                            "calendar": parsed.get("calendar"),
-                            "peer_review": parsed.get("peer_review"),
-                            "draft_v1": parsed.get("draft_v1", ""),
-                            "draft_v2": parsed.get("draft_v2", "")
-                        }
-                    except Exception as parse_err:
-                        print(f"[Pipeline Finished Parse Error]: {parse_err}")
-                elif "tool_call_result" in sse_event:
-                    try:
-                        clean = sse_event.strip().replace("data: ", "", 1)
-                        parsed = json.loads(clean)
-                        if parsed.get("sources"):
-                            accumulated_sources = parsed["sources"]
-                    except Exception:
-                        pass
-
-                stream_bus.publish(target_id, sse_event, loop=loop)
-
-        except Exception as exc:
-            print(f"[Stream Worker Error]: {exc}")
-            err_event = f"data: {json.dumps({'type': 'pipeline_error', 'error': str(exc)})}\n\n"
-            stream_bus.publish(target_id, err_event, loop=loop)
-        finally:
-            # Persist state to SQLite WAL
-            if session_id and accumulated_research:
-                turn_uid = f"turn_{int(time.time())}_{uuid.uuid4().hex[:6]}"
-                try:
-                    database.save_turn(
-                        session_id=session_id,
-                        turn_id=turn_uid,
-                        prompt=prompt,
-                        research=accumulated_research,
-                        sources=accumulated_sources,
-                        deliverables=deliverables_dict,
-                        plot_path=plot_path,
-                        user_id=active_user_id
-                    )
-                    print(f"[SQLite WAL] Persisted turn {turn_uid} for session {session_id}")
-                except Exception as db_err:
-                    print(f"[Database Save Error]: {db_err}")
-
-            stream_bus.finish_stream(target_id, loop=loop)
-
-    worker_thread = threading.Thread(target=run_pipeline_worker, args=(new_stream_id,), daemon=True)
-    worker_thread.start()
-
-    # 5. Async HTTP Streaming Generator
+    # 4. Async HTTP Streaming Generator subscribed to channel
     async def event_stream_wrapper():
         q = asyncio.Queue()
         channel.subscribe(q)
         latest_seen = 0
         try:
-            # Yield any events published immediately upon thread launch
             missed = channel.get_events_since(0)
             for ev in missed:
                 if ev.event_id > latest_seen:
@@ -346,17 +272,23 @@ async def stream_agents(
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
             "X-Stream-ID": new_stream_id,
+            "X-Job-ID": new_job_id,
         }
     )
 
 
 @app.post("/api/stream/cancel")
 async def cancel_stream_endpoint(request: Request):
-    """Cancel an active agent research stream."""
+    """Cancel an active agent research stream and mark any persistent job cancelled."""
     try:
+        active_user_id = resolve_user_id(request)
         data = await request.json()
         target_sid = data.get("stream_id")
+        target_job_id = data.get("job_id")
         target_sess = data.get("session_id")
+        if target_job_id:
+            job_manager.cancel_job(target_job_id, user_id=active_user_id)
+            return {"success": True, "message": f"Job {target_job_id} cancelled."}
         if not target_sid and target_sess:
             target_sid = stream_bus.get_active_stream_for_session(target_sess)
         if target_sid:
@@ -367,11 +299,83 @@ async def cancel_stream_endpoint(request: Request):
         return JSONResponse(status_code=500, content={"success": False, "error": str(e)})
 
 
+# =====================================================================
+# Persistent Background Job Queue Endpoints
+# =====================================================================
+
+class JobSubmitRequest(BaseModel):
+    prompt: str
+    client: Optional[str] = None
+    mode: str = "auto"
+    engine: str = "gemini"
+    session_id: Optional[str] = None
+    paper_ids: Optional[List[str]] = None
+    gemini_api_key: Optional[str] = None
+
+
+@app.post("/api/jobs/submit")
+async def submit_research_job(request: Request, req: JobSubmitRequest):
+    """Enqueue a decoupled background research job and return immediately."""
+    active_user_id = resolve_user_id(request)
+    if not req.prompt.strip():
+        return JSONResponse(status_code=400, content={"success": False, "error": "Prompt is required."})
+
+    loop = asyncio.get_running_loop()
+    res = job_manager.enqueue_job(
+        prompt=req.prompt,
+        user_id=active_user_id,
+        client_name=req.client,
+        mode=req.mode,
+        engine=req.engine,
+        session_id=req.session_id,
+        paper_ids=req.paper_ids,
+        gemini_api_key=req.gemini_api_key,
+        loop=loop,
+    )
+    return {
+        "success": True,
+        "job_id": res["job_id"],
+        "stream_id": res["stream_id"],
+        "job": res["job"],
+    }
+
+
+@app.get("/api/jobs")
+async def list_jobs_endpoint(request: Request, limit: int = 20):
+    """List active & recent background research jobs for the authenticated user."""
+    active_user_id = resolve_user_id(request)
+    storage = database.get_storage_backend()
+    jobs_list = storage.list_research_jobs(limit=limit, user_id=active_user_id)
+    return {"jobs": jobs_list, "user_id": active_user_id}
+
+
+@app.get("/api/jobs/{job_id}")
+async def get_job_endpoint(request: Request, job_id: str):
+    """Fetch status, progress percentage, and stage for a specific job."""
+    active_user_id = resolve_user_id(request)
+    storage = database.get_storage_backend()
+    job = storage.get_research_job(job_id, user_id=active_user_id)
+    if not job:
+        return JSONResponse(status_code=404, content={"success": False, "error": "Job not found."})
+    return {"success": True, "job": job}
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+async def cancel_job_endpoint(request: Request, job_id: str):
+    """Cancel a queued or running background research job."""
+    active_user_id = resolve_user_id(request)
+    cancelled = job_manager.cancel_job(job_id, user_id=active_user_id)
+    if not cancelled:
+        return JSONResponse(status_code=404, content={"success": False, "error": "Job not found."})
+    return {"success": True, "job_id": job_id, "status": "cancelled"}
+
+
 @app.post("/api/upload-paper")
 async def upload_paper(request: Request, file: UploadFile = File(...)):
-    """Upload research paper (PDF), extract text with pdfplumber, and index persistently in user's isolated SQLite database."""
+    """Upload PDF paper, save text to tenant DB, and index page-level chunks into ChromaDB Vector RAG."""
     try:
         active_user_id = resolve_user_id(request)
+        storage = database.get_storage_backend()
         if not file.filename.lower().endswith(".pdf"):
             return JSONResponse(status_code=400, content={"success": False, "error": "Only PDF files are supported."})
 
@@ -380,27 +384,39 @@ async def upload_paper(request: Request, file: UploadFile = File(...)):
         save_path = PAPERS_DIR / f"{paper_id}_{file.filename}"
         save_path.write_bytes(file_bytes)
 
-        # Extract text using pdfplumber
-        extracted_text = []
+        # Extract text page-by-page using pdfplumber (up to 100 pages)
+        extracted_sections = []
+        pages_for_rag = []
         page_count = 0
         with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
             page_count = len(pdf.pages)
-            for page in pdf.pages[:30]:  # Up to 30 pages
+            for idx, page in enumerate(pdf.pages[:100], 1):
                 text = page.extract_text()
-                if text:
-                    extracted_text.append(text)
+                if text and text.strip():
+                    extracted_sections.append(f"--- Page {idx} ---\n{text.strip()}")
+                    pages_for_rag.append((idx, text.strip()))
 
-        full_text = "\n\n".join(extracted_text)
+        full_text = "\n\n".join(extracted_sections)
         if not full_text.strip():
             full_text = f"[PDF loaded: {file.filename} ({page_count} pages). No extractable text stream detected.]"
 
-        database.save_uploaded_paper(
+        storage.save_uploaded_paper(
             paper_id=paper_id,
             filename=file.filename,
             page_count=page_count,
             text=full_text,
             user_id=active_user_id
         )
+
+        # Index chunks into per-user ChromaDB vector store
+        chunks_indexed = 0
+        if pages_for_rag:
+            chunks_indexed = index_paper_pages(
+                user_id=active_user_id,
+                paper_id=paper_id,
+                filename=file.filename,
+                pages=pages_for_rag,
+            )
 
         return {
             "success": True,
@@ -409,6 +425,8 @@ async def upload_paper(request: Request, file: UploadFile = File(...)):
                 "filename": file.filename,
                 "page_count": page_count,
                 "char_count": len(full_text),
+                "chunks_indexed": chunks_indexed,
+                "rag_indexed": chunks_indexed > 0,
                 "uploaded_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             },
             "user_id": active_user_id
@@ -417,37 +435,73 @@ async def upload_paper(request: Request, file: UploadFile = File(...)):
         return JSONResponse(status_code=500, content={"success": False, "error": str(e)})
 
 
+class PaperSearchRequest(BaseModel):
+    query: str
+    paper_ids: Optional[List[str]] = None
+    top_k: int = 6
+
+
+@app.post("/api/papers/search")
+async def search_papers_rag(request: Request, req: PaperSearchRequest):
+    """Run semantic similarity search across the authenticated user's uploaded PDFs via ChromaDB."""
+    active_user_id = resolve_user_id(request)
+    if not req.query.strip():
+        return JSONResponse(status_code=400, content={"success": False, "error": "Search query is required."})
+
+    passages = retrieve_relevant_passages(
+        user_id=active_user_id,
+        query=req.query,
+        paper_ids=req.paper_ids,
+        top_k=min(max(1, req.top_k), 20),
+    )
+    return {
+        "success": True,
+        "query": req.query,
+        "results": passages,
+        "vector_stats": get_user_vector_stats(active_user_id),
+    }
+
+
 @app.get("/api/papers")
 async def list_papers(request: Request):
-    """List all uploaded reference research papers from user's isolated SQLite database."""
+    """List all uploaded reference research papers & vector store telemetry for the active user."""
     active_user_id = resolve_user_id(request)
-    papers_summary = database.get_all_uploaded_papers(user_id=active_user_id)
-    return {"papers": papers_summary, "user_id": active_user_id}
+    storage = database.get_storage_backend()
+    papers_summary = storage.get_all_uploaded_papers(user_id=active_user_id)
+    return {
+        "papers": papers_summary,
+        "vector_stats": get_user_vector_stats(active_user_id),
+        "user_id": active_user_id,
+    }
 
 
 @app.delete("/api/papers/{paper_id}")
 async def delete_paper(request: Request, paper_id: str):
-    """Delete an uploaded reference paper from user's isolated database."""
+    """Delete an uploaded reference paper and its ChromaDB vectors from user's isolated store."""
     active_user_id = resolve_user_id(request)
-    success = database.delete_uploaded_paper(paper_id, user_id=active_user_id)
+    storage = database.get_storage_backend()
+    success = storage.delete_uploaded_paper(paper_id, user_id=active_user_id)
+    delete_paper_vectors(active_user_id, paper_id)
     if success:
-        return {"success": True, "message": "Paper removed."}
+        return {"success": True, "message": "Paper and semantic vectors removed."}
     return JSONResponse(status_code=404, content={"success": False, "error": "Paper not found."})
 
 
 @app.get("/api/sessions")
 async def list_sessions(request: Request):
-    """Retrieve persistent research sessions from user's isolated SQLite database."""
+    """Retrieve persistent research sessions from user's isolated database."""
     active_user_id = resolve_user_id(request)
-    sessions_list = database.get_all_sessions(limit=25, user_id=active_user_id)
+    storage = database.get_storage_backend()
+    sessions_list = storage.get_all_sessions(limit=25, user_id=active_user_id)
     return {"sessions": sessions_list, "user_id": active_user_id}
 
 
 @app.get("/api/session/{session_id}")
 async def get_session(request: Request, session_id: str):
-    """Retrieve prior research history and all turns for active session from user's isolated SQLite database."""
+    """Retrieve prior research history and all turns for active session from user's isolated database."""
     active_user_id = resolve_user_id(request)
-    history = database.get_session_history(session_id, limit=30, user_id=active_user_id)
+    storage = database.get_storage_backend()
+    history = storage.get_session_history(session_id, limit=30, user_id=active_user_id)
     if not history:
         return {"exists": False, "turns": [], "last_research": "", "history_count": 0, "user_id": active_user_id}
     last_t = history[-1]
@@ -462,14 +516,15 @@ async def get_session(request: Request, session_id: str):
 
 @app.delete("/api/session/{session_id}")
 async def reset_session(request: Request, session_id: str):
-    """Reset research session memory in user's isolated SQLite database."""
+    """Reset research session memory in user's isolated database."""
     active_user_id = resolve_user_id(request)
-    database.reset_session(session_id, user_id=active_user_id)
+    storage = database.get_storage_backend()
+    storage.reset_session(session_id, user_id=active_user_id)
     return {"success": True, "message": "Session research memory reset.", "user_id": active_user_id}
 
 
 # =====================================================================
-# Identity & Authentication Routes
+# Identity & Authentication Routes (bcrypt + Signed HttpOnly JWT + OAuth2)
 # =====================================================================
 
 class SignupRequest(BaseModel):
@@ -485,10 +540,21 @@ class LoginRequest(BaseModel):
 
 @app.post("/api/auth/signup")
 async def auth_signup(req: SignupRequest):
-    """Register a new user account with secure SQLite persistence."""
+    """Register a new user with bcrypt password hashing and issue signed HttpOnly JWT cookie."""
     try:
-        user = database.create_user(req.name, req.email, req.password)
-        return {"success": True, "user": user}
+        storage = database.get_storage_backend()
+        user = storage.create_user(req.name, req.email, req.password)
+        token = create_access_token(user)
+        resp = JSONResponse(
+            content={
+                "success": True,
+                "user": user,
+                "auth_mode": "jwt_httponly_cookie",
+                "access_token": token,
+            }
+        )
+        set_auth_cookie(resp, token)
+        return resp
     except ValueError as ve:
         return JSONResponse(status_code=400, content={"success": False, "error": str(ve)})
     except Exception as e:
@@ -497,14 +563,120 @@ async def auth_signup(req: SignupRequest):
 
 @app.post("/api/auth/login")
 async def auth_login(req: LoginRequest):
-    """Authenticate existing credentials against salted sha256 hash in SQLite."""
+    """Authenticate credentials against bcrypt/upgraded hash and issue signed HttpOnly JWT cookie."""
     try:
-        user = database.authenticate_user(req.email, req.password)
-        return {"success": True, "user": user}
+        storage = database.get_storage_backend()
+        user = storage.authenticate_user(req.email, req.password)
+        token = create_access_token(user)
+        resp = JSONResponse(
+            content={
+                "success": True,
+                "user": user,
+                "auth_mode": "jwt_httponly_cookie",
+                "access_token": token,
+            }
+        )
+        set_auth_cookie(resp, token)
+        return resp
     except ValueError as ve:
         return JSONResponse(status_code=401, content={"success": False, "error": str(ve)})
     except Exception as e:
         return JSONResponse(status_code=500, content={"success": False, "error": f"Authentication error: {str(e)}"})
+
+
+@app.post("/api/auth/logout")
+async def auth_logout():
+    """Terminate session cleanly by clearing the HttpOnly JWT cookie."""
+    resp = JSONResponse(content={"success": True, "message": "Signed out cleanly."})
+    clear_auth_cookie(resp)
+    return resp
+
+
+@app.get("/api/auth/me")
+async def auth_me(request: Request):
+    """Return cryptographically authenticated current user from JWT cookie / Bearer token."""
+    claims = get_authenticated_claims(request)
+    if not claims or not claims.get("sub"):
+        return {"authenticated": False, "user": None, "auth_mode": "guest"}
+
+    storage = database.get_storage_backend()
+    user = storage.get_user_by_id(str(claims["sub"]))
+    if not user:
+        return {"authenticated": False, "user": None, "auth_mode": "guest"}
+
+    return {
+        "authenticated": True,
+        "auth_mode": "jwt_httponly_cookie",
+        "user": {
+            "user_id": user["user_id"],
+            "name": user["name"],
+            "email": user["email"],
+            "plan": user["plan"],
+            "db_file": user.get("db_file") or f"{user['user_id']}.db",
+        },
+    }
+
+
+@app.get("/api/auth/providers")
+async def auth_providers():
+    """Report supported OAuth2 and local cryptographic authentication providers."""
+    return get_oauth_providers_status()
+
+
+@app.get("/api/auth/oauth/{provider}/login")
+async def oauth_login(request: Request, provider: str):
+    """Redirect user to configured Google or GitHub OAuth2 consent screen."""
+    provider_clean = provider.strip().lower()
+    callback_url = str(request.base_url).rstrip("/") + f"/api/auth/oauth/{provider_clean}/callback"
+    state = create_oauth_state_token(provider_clean)
+
+    if provider_clean == "google":
+        url = build_google_auth_url(callback_url, state)
+    elif provider_clean == "github":
+        url = build_github_auth_url(callback_url, state)
+    else:
+        return JSONResponse(status_code=400, content={"success": False, "error": "Unsupported OAuth provider."})
+
+    if not url:
+        return JSONResponse(
+            status_code=501,
+            content={
+                "success": False,
+                "error": f"{provider_clean.title()} OAuth2 is not configured yet. Set "
+                         f"{provider_clean.upper()}_OAUTH_CLIENT_ID and {provider_clean.upper()}_OAUTH_CLIENT_SECRET in .env.",
+            },
+        )
+    return RedirectResponse(url=url)
+
+
+@app.get("/api/auth/oauth/{provider}/callback")
+async def oauth_callback(request: Request, provider: str, code: str = "", state: str = ""):
+    """Handle Google/GitHub OAuth2 callback, verify state, mint JWT cookie, and redirect home."""
+    provider_clean = provider.strip().lower()
+    if not code or not state or not verify_oauth_state_token(state, provider_clean):
+        return JSONResponse(status_code=400, content={"success": False, "error": "Invalid or expired OAuth state."})
+
+    callback_url = str(request.base_url).rstrip("/") + f"/api/auth/oauth/{provider_clean}/callback"
+    try:
+        if provider_clean == "google":
+            profile = exchange_google_code(code, callback_url)
+        elif provider_clean == "github":
+            profile = exchange_github_code(code, callback_url)
+        else:
+            return JSONResponse(status_code=400, content={"success": False, "error": "Unsupported OAuth provider."})
+
+        storage = database.get_storage_backend()
+        user = storage.create_or_login_oauth_user(
+            name=profile["name"],
+            email=profile["email"],
+            provider=provider_clean,
+        )
+        token = create_access_token(user)
+        resp = RedirectResponse(url="/?oauth=success")
+        set_auth_cookie(resp, token)
+        return resp
+    except Exception as exc:
+        return JSONResponse(status_code=400, content={"success": False, "error": str(exc)})
 
 
 class PipelineRequest(BaseModel):
@@ -649,8 +821,9 @@ async def send_brief(req: SendBriefRequest):
 
 
 @app.get("/api/status")
-async def get_status():
-    """System health, model configuration, and safe-hand failover status."""
+async def get_status(request: Request):
+    """System health, model configuration, storage, RAG, auth, and job queue telemetry."""
+    active_user_id = resolve_user_id(request)
     return {
         "status": "online",
         "gemini_key_configured": is_live_key_configured(),
@@ -658,6 +831,14 @@ async def get_status():
             "researcher": RESEARCHER_MODEL,
             "email": EMAIL_MODEL,
             "scheduler": SCHEDULER_MODEL,
+        },
+        "storage": database.get_storage_info(),
+        "auth": get_oauth_providers_status(),
+        "rag": get_user_vector_stats(active_user_id),
+        "job_queue": {
+            "engine": "Persistent ThreadPoolExecutor + Redis/SSE Bus",
+            "max_workers": 4,
+            "redis_configured": bool(os.getenv("REDIS_URL")),
         },
         "safe_hand_failover": {
             "enabled": True,
